@@ -154,3 +154,29 @@ func TestMoveRefusesAClosedSession(t *testing.T) {
 		t.Fatalf("nothing may be written: %d session updates, table statuses %v", len(sessions.updated), tables.statuses)
 	}
 }
+
+type promotionStub struct {
+	repositories.IPromotion
+	promotion entities.Promotion
+}
+
+func (s promotionStub) GetPromotionById(primitive.ObjectID) (entities.Promotion, error) {
+	return s.promotion, nil
+}
+
+// The discount shown when a Promotion is applied must be the one Close will
+// give: a percentage of the same Table Charge, one-hour minimum included.
+func TestApplyPercentPromotionUsesTheOneHourMinimum(t *testing.T) {
+	sessions := &sessionStub{session: entities.TableSession{Status: "ACTIVE", RatePerHour: 100, StartTime: time.Now()}}
+	promos := promotionStub{promotion: entities.Promotion{Name: "10%", Type: "DISCOUNT_PCT", DiscountPct: 10}}
+	body := `{"promotionId":"` + primitive.NewObjectID().Hex() + `"}`
+
+	w := serve(ApplyPromotionToSession(sessions, promos), http.MethodPost, "/promotion", primitive.NewObjectID().Hex(), body)
+
+	if w.Code != http.StatusOK || len(sessions.updated) != 1 {
+		t.Fatalf("expected 200 and the Session saved, got %d %s", w.Code, w.Body.String())
+	}
+	if got := sessions.updated[0].PromotionDiscount; got != 10 {
+		t.Fatalf("expected 10%% of the one-hour minimum (10), got %v", got)
+	}
+}

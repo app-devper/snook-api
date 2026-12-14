@@ -95,12 +95,7 @@ func CloseTable(sessionEntity repositories.ITableSession, tableEntity repositori
 		if req.TableCharge != nil && *req.TableCharge >= session.RatePerHour {
 			session.TableCharge = math.Round(*req.TableCharge*100) / 100
 		} else {
-			billableMins := totalMins
-			if billableMins < 60 {
-				billableMins = 60
-			}
-			hours := math.Round((billableMins/60)*1e6) / 1e6
-			session.TableCharge = math.Round(math.Ceil(hours)*session.RatePerHour*100) / 100
+			session.TableCharge = tableChargeFor(totalMins, session.RatePerHour)
 		}
 
 		// Recalculate promotion discount at close time
@@ -318,7 +313,7 @@ func ApplyPromotionToSession(sessionEntity repositories.ITableSession, promotion
 				promoDiscount = promo.FreeHours * session.RatePerHour
 			}
 		case "DISCOUNT_PCT":
-			currentCharge := math.Ceil(math.Round((elapsed/60)*1e6)/1e6) * session.RatePerHour
+			currentCharge := tableChargeFor(elapsed, session.RatePerHour)
 			promoDiscount = math.Round(currentCharge*promo.DiscountPct) / 100
 		case "DISCOUNT_AMT":
 			promoDiscount = promo.DiscountAmt
@@ -420,4 +415,15 @@ func endPause(session entities.TableSession, now time.Time) entities.TableSessio
 // playedMinutes is the Session's chargeable time up to now, never negative.
 func playedMinutes(session entities.TableSession, now time.Time) float64 {
 	return math.Max(0, now.Sub(session.StartTime).Minutes()-session.TotalPausedMins)
+}
+
+// minimumChargedMinutes is the least time a Session is charged for.
+const minimumChargedMinutes = 60
+
+// tableChargeFor is the Table Charge for played minutes: started hours at
+// the rate, with a one-hour minimum.
+func tableChargeFor(minutes float64, ratePerHour float64) float64 {
+	billable := math.Max(minutes, minimumChargedMinutes)
+	hours := math.Round((billable/60)*1e6) / 1e6
+	return math.Round(math.Ceil(hours)*ratePerHour*100) / 100
 }
