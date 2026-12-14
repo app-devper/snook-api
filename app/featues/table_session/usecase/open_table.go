@@ -75,24 +75,27 @@ func CloseTable(sessionEntity repositories.ITableSession, tableEntity repositori
 			session.Discount = req.Discount
 			session.Note = req.Note
 		}
-		now := time.Now()
-		session.EndTime = &now
-		totalMins := now.Sub(session.StartTime).Minutes() - session.TotalPausedMins
-		if totalMins < 0 {
-			totalMins = 0
+		orders, err := orderEntity.GetOrdersBySessionId(sessionId)
+		if err != nil {
+			errcode.Abort(ctx, http.StatusInternalServerError, errcode.TS_INTERNAL_001, "cannot read the Session's orders")
+			return
 		}
+		payments, err := paymentEntity.GetPaymentsBySessionId(sessionId)
+		if err != nil {
+			errcode.Abort(ctx, http.StatusInternalServerError, errcode.TS_INTERNAL_001, "cannot read the Session's payments")
+			return
+		}
+		now := time.Now()
+		session = endPause(session, now)
+		session.EndTime = &now
+		totalMins := playedMinutes(session, now)
 		session.DurationMins = math.Round(totalMins*100) / 100
 
 		// Use frontend-provided tableCharge if available, otherwise calculate
 		if req.TableCharge != nil && *req.TableCharge >= session.RatePerHour {
 			session.TableCharge = math.Round(*req.TableCharge*100) / 100
 		} else {
-			billableMins := totalMins
-			if billableMins < 60 {
-				billableMins = 60
-			}
-			hours := math.Round((billableMins/60)*1e6) / 1e6
-			session.TableCharge = math.Round(math.Ceil(hours)*session.RatePerHour*100) / 100
+			session.TableCharge = tableChargeFor(totalMins, session.RatePerHour)
 		}
 
 		// Recalculate promotion discount at close time
@@ -114,7 +117,6 @@ func CloseTable(sessionEntity repositories.ITableSession, tableEntity repositori
 			}
 		}
 
-		orders, _ := orderEntity.GetOrdersBySessionId(sessionId)
 		foodTotal := 0.0
 		for _, o := range orders {
 			foodTotal += o.Total
@@ -126,7 +128,6 @@ func CloseTable(sessionEntity repositories.ITableSession, tableEntity repositori
 		}
 
 		// Sum existing payments
-		payments, _ := paymentEntity.GetPaymentsBySessionId(sessionId)
 		paidTotal := 0.0
 		for _, p := range payments {
 			paidTotal += p.Amount
@@ -209,9 +210,7 @@ func ResumeTable(sessionEntity repositories.ITableSession) gin.HandlerFunc {
 			errcode.Abort(ctx, http.StatusBadRequest, errcode.TS_BAD_REQUEST_002, "session is not paused")
 			return
 		}
-		pausedDuration := time.Since(*session.PausedAt).Minutes()
-		session.TotalPausedMins += pausedDuration
-		session.PausedAt = nil
+		session = endPause(session, time.Now())
 		session.Status = "ACTIVE"
 		if err := sessionEntity.UpdateTableSession(sessionId, session); err != nil {
 			errcode.Abort(ctx, http.StatusBadRequest, errcode.TS_BAD_REQUEST_002, err.Error())
@@ -241,6 +240,10 @@ func TransferTable(sessionEntity repositories.ITableSession, tableEntity reposit
 		session, err := sessionEntity.GetTableSessionById(sessionId)
 		if err != nil {
 			errcode.Abort(ctx, http.StatusBadRequest, errcode.TS_BAD_REQUEST_002, "session not found")
+			return
+		}
+		if session.Status == "CLOSED" {
+			errcode.Abort(ctx, http.StatusBadRequest, errcode.TS_BAD_REQUEST_002, "session already closed")
 			return
 		}
 		newTable, err := tableEntity.GetTableById(newTableId)
@@ -302,17 +305,15 @@ func ApplyPromotionToSession(sessionEntity repositories.ITableSession, promotion
 		}
 		// Calculate promotion discount based on type
 		promoDiscount := 0.0
-		elapsed := time.Since(session.StartTime).Minutes() - session.TotalPausedMins
-		if elapsed < 0 {
-			elapsed = 0
-		}
+		now := time.Now()
+		elapsed := playedMinutes(endPause(session, now), now)
 		switch promo.Type {
 		case "FREE_HOURS":
 			if promo.PlayHours > 0 && (elapsed/60) >= promo.PlayHours {
 				promoDiscount = promo.FreeHours * session.RatePerHour
 			}
 		case "DISCOUNT_PCT":
-			currentCharge := math.Ceil(math.Round((elapsed/60)*1e6)/1e6) * session.RatePerHour
+			currentCharge := tableChargeFor(elapsed, session.RatePerHour)
 			promoDiscount = math.Round(currentCharge*promo.DiscountPct) / 100
 		case "DISCOUNT_AMT":
 			promoDiscount = promo.DiscountAmt
@@ -397,4 +398,32 @@ func GetActiveSessionByTableId(sessionEntity repositories.ITableSession) gin.Han
 		}
 		ctx.JSON(http.StatusOK, session)
 	}
+}
+
+// endPause adds a pause that is under way to the Session's paused minutes and
+// clears it, so time spent Paused is never charged (glossary: Pause).
+func endPause(session entities.TableSession, now time.Time) entities.TableSession {
+	if session.PausedAt == nil {
+		return session
+	}
+	ended := session
+	ended.TotalPausedMins += now.Sub(*session.PausedAt).Minutes()
+	ended.PausedAt = nil
+	return ended
+}
+
+// playedMinutes is the Session's chargeable time up to now, never negative.
+func playedMinutes(session entities.TableSession, now time.Time) float64 {
+	return math.Max(0, now.Sub(session.StartTime).Minutes()-session.TotalPausedMins)
+}
+
+// minimumChargedMinutes is the least time a Session is charged for.
+const minimumChargedMinutes = 60
+
+// tableChargeFor is the Table Charge for played minutes: started hours at
+// the rate, with a one-hour minimum.
+func tableChargeFor(minutes float64, ratePerHour float64) float64 {
+	billable := math.Max(minutes, minimumChargedMinutes)
+	hours := math.Round((billable/60)*1e6) / 1e6
+	return math.Round(math.Ceil(hours)*ratePerHour*100) / 100
 }

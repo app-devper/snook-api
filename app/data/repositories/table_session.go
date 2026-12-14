@@ -84,7 +84,14 @@ func (entity *tableSessionEntity) UpdateTableSession(id primitive.ObjectID, sess
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	session.UpdatedDate = time.Now()
-	_, err := entity.col.UpdateOne(ctx, bson.M{"_id": id}, bson.M{"$set": bson.M{
+	_, err := entity.col.UpdateOne(ctx, bson.M{"_id": id}, bson.M{"$set": sessionUpdate(session)})
+	return err
+}
+
+// sessionUpdate is every Session field Pause, Resume, Move, Promotion and
+// Close may change; a field left out here is silently not saved.
+func sessionUpdate(session entities.TableSession) bson.M {
+	return bson.M{
 		"status":            session.Status,
 		"endTime":           session.EndTime,
 		"pausedAt":          session.PausedAt,
@@ -100,10 +107,11 @@ func (entity *tableSessionEntity) UpdateTableSession(id primitive.ObjectID, sess
 		"note":              session.Note,
 		"tableId":           session.TableId,
 		"tableName":         session.TableName,
+		"tableType":         session.TableType,
+		"ratePerHour":       session.RatePerHour,
 		"updatedBy":         session.UpdatedBy,
 		"updatedDate":       session.UpdatedDate,
-	}})
-	return err
+	}
 }
 
 func (entity *tableSessionEntity) GetSessionSummary(startDate, endDate time.Time) (entities.SessionSummary, error) {
