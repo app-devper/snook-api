@@ -60,20 +60,7 @@ func (entity *promotionEntity) GetActivePromotions(tableType string) ([]entities
 	logrus.Info("GetActivePromotions")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	now := time.Now()
-	filter := bson.M{
-		"status":    "ACTIVE",
-		"startDate": bson.M{"$lte": now},
-		"endDate":   bson.M{"$gte": now},
-	}
-	if tableType != "" {
-		filter["$or"] = []bson.M{
-			{"tableTypes": tableType},
-			{"tableTypes": bson.M{"$exists": false}},
-			{"tableTypes": nil},
-			{"tableTypes": bson.A{}},
-		}
-	}
+	filter := activePromotionFilter(tableType, time.Now())
 	cursor, err := entity.col.Find(ctx, filter)
 	if err != nil {
 		return nil, err
@@ -83,6 +70,24 @@ func (entity *promotionEntity) GetActivePromotions(tableType string) ([]entities
 		return nil, err
 	}
 	return promos, nil
+}
+
+func activePromotionFilter(tableType string, now time.Time) bson.M {
+	day := entities.PromotionDay(now)
+	filter := bson.M{
+		"status":    "ACTIVE",
+		"startDate": bson.M{"$lte": day},
+		"endDate":   bson.M{"$gte": day},
+	}
+	if tableType != "" {
+		filter["$or"] = []bson.M{
+			{"tableTypes": tableType},
+			{"tableTypes": bson.M{"$exists": false}},
+			{"tableTypes": nil},
+			{"tableTypes": bson.A{}},
+		}
+	}
+	return filter
 }
 
 func (entity *promotionEntity) CreatePromotion(promo entities.Promotion) (entities.Promotion, error) {

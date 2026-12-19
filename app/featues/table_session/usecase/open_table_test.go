@@ -61,6 +61,7 @@ type paymentStub struct {
 	payments []entities.Payment
 	err      error
 	created  []entities.Payment
+	deleted  int
 }
 
 func (s *paymentStub) GetPaymentsBySessionId(primitive.ObjectID) ([]entities.Payment, error) {
@@ -70,6 +71,11 @@ func (s *paymentStub) GetPaymentsBySessionId(primitive.ObjectID) ([]entities.Pay
 func (s *paymentStub) CreatePayment(p entities.Payment) (entities.Payment, error) {
 	s.created = append(s.created, p)
 	return p, nil
+}
+
+func (s *paymentStub) DeletePayment(primitive.ObjectID) error {
+	s.deleted++
+	return nil
 }
 
 func serve(handler gin.HandlerFunc, method, path, sessionId, body string) *httptest.ResponseRecorder {
@@ -85,7 +91,7 @@ func serve(handler gin.HandlerFunc, method, path, sessionId, body string) *httpt
 
 func closeSession(session entities.TableSession, orders orderStub, payments *paymentStub) (*httptest.ResponseRecorder, *sessionStub, *paymentStub) {
 	sessions := &sessionStub{session: session}
-	handler := CloseTable(sessions, &tableStub{}, orders, payments, nil)
+	handler := CloseTable(sessions, &tableStub{}, orders, payments, &creditorStub{}, nil)
 	w := serve(handler, http.MethodPost, "/close", primitive.NewObjectID().Hex(), `{}`)
 	return w, sessions, payments
 }
@@ -168,7 +174,8 @@ func (s promotionStub) GetPromotionById(primitive.ObjectID) (entities.Promotion,
 // give: a percentage of the same Table Charge, one-hour minimum included.
 func TestApplyPercentPromotionUsesTheOneHourMinimum(t *testing.T) {
 	sessions := &sessionStub{session: entities.TableSession{Status: "ACTIVE", RatePerHour: 100, StartTime: time.Now()}}
-	promos := promotionStub{promotion: entities.Promotion{Name: "10%", Type: "DISCOUNT_PCT", DiscountPct: 10}}
+	today := entities.PromotionDay(time.Now())
+	promos := promotionStub{promotion: entities.Promotion{Name: "10%", Type: "DISCOUNT_PCT", DiscountPct: 10, Status: "ACTIVE", StartDate: today, EndDate: today}}
 	body := `{"promotionId":"` + primitive.NewObjectID().Hex() + `"}`
 
 	w := serve(ApplyPromotionToSession(sessions, promos), http.MethodPost, "/promotion", primitive.NewObjectID().Hex(), body)
@@ -178,5 +185,90 @@ func TestApplyPercentPromotionUsesTheOneHourMinimum(t *testing.T) {
 	}
 	if got := sessions.updated[0].PromotionDiscount; got != 10 {
 		t.Fatalf("expected 10%% of the one-hour minimum (10), got %v", got)
+	}
+}
+
+type creditorStub struct {
+	repositories.ICreditor
+	created []entities.Creditor
+	err     error
+}
+
+func (s *creditorStub) CreateCreditor(c entities.Creditor) (entities.Creditor, error) {
+	if s.err != nil {
+		return entities.Creditor{}, s.err
+	}
+	s.created = append(s.created, c)
+	return c, nil
+}
+
+func closeLeavingUnpaid(body string, tabs *creditorStub) (*httptest.ResponseRecorder, *sessionStub, *paymentStub) {
+	sessions := &sessionStub{session: entities.TableSession{Status: "ACTIVE", RatePerHour: 100, StartTime: time.Now().Add(-60 * time.Minute)}}
+	payments := &paymentStub{}
+	w := serve(CloseTable(sessions, &tableStub{}, orderStub{}, payments, tabs, nil), http.MethodPost, "/close", primitive.NewObjectID().Hex(), body)
+	return w, sessions, payments
+}
+
+func TestCloseLeavingTheRestUnpaidOpensATabForIt(t *testing.T) {
+	tabs := &creditorStub{}
+
+	w, sessions, payments := closeLeavingUnpaid(`{"paymentType":"OUTSTANDING","paymentNote":"Somchai"}`, tabs)
+
+	if w.Code != http.StatusOK || len(sessions.updated) != 1 {
+		t.Fatalf("expected 200 and the Session closed, got %d %s", w.Code, w.Body.String())
+	}
+	if len(tabs.created) != 1 || len(payments.created) != 1 {
+		t.Fatalf("expected one Tab and one payment, got %d and %d", len(tabs.created), len(payments.created))
+	}
+	tab, paid := tabs.created[0], payments.created[0]
+	if tab.CustomerName != "Somchai" || tab.Amount != paid.Amount || tab.Remaining != paid.Amount || tab.Status != "PENDING" || paid.Amount <= 0 {
+		t.Fatalf("the Tab does not match the unpaid rest: %+v for %+v", tab, paid)
+	}
+}
+
+func TestCloseRefusesATabWithoutACustomerName(t *testing.T) {
+	tabs := &creditorStub{}
+
+	w, sessions, payments := closeLeavingUnpaid(`{"paymentType":"OUTSTANDING","paymentNote":"  "}`, tabs)
+
+	if w.Code != http.StatusBadRequest || len(sessions.updated) != 0 || len(payments.created) != 0 || len(tabs.created) != 0 {
+		t.Fatalf("expected 400 and nothing recorded, got %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestCloseKeepsTheSessionOpenWhenItsTabCannotBeSaved(t *testing.T) {
+	tabs := &creditorStub{err: errors.New("mongo down")}
+
+	w, sessions, payments := closeLeavingUnpaid(`{"paymentType":"OUTSTANDING","paymentNote":"Somchai"}`, tabs)
+
+	if w.Code != http.StatusInternalServerError || len(sessions.updated) != 0 || len(payments.created) != payments.deleted {
+		t.Fatalf("expected 500 with the Session open and no payment left, got %d %s", w.Code, w.Body.String())
+	}
+}
+
+func applyPromotion(promo entities.Promotion) (*httptest.ResponseRecorder, *sessionStub) {
+	sessions := &sessionStub{session: entities.TableSession{Status: "ACTIVE", RatePerHour: 100, StartTime: time.Now(), TableType: "Pool"}}
+	body := `{"promotionId":"` + primitive.NewObjectID().Hex() + `"}`
+	w := serve(ApplyPromotionToSession(sessions, promotionStub{promotion: promo}), http.MethodPost, "/promotion", primitive.NewObjectID().Hex(), body)
+	return w, sessions
+}
+
+func TestApplyRefusesAPromotionThatHasEnded(t *testing.T) {
+	yesterday := entities.PromotionDay(time.Now()).AddDate(0, 0, -1)
+
+	w, sessions := applyPromotion(entities.Promotion{Type: "DISCOUNT_AMT", DiscountAmt: 50, Status: "ACTIVE", StartDate: yesterday, EndDate: yesterday})
+
+	if w.Code != http.StatusBadRequest || len(sessions.updated) != 0 {
+		t.Fatalf("expected 400 and no discount, got %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestApplyRefusesAPromotionForAnotherTableType(t *testing.T) {
+	today := entities.PromotionDay(time.Now())
+
+	w, sessions := applyPromotion(entities.Promotion{Type: "DISCOUNT_AMT", DiscountAmt: 50, Status: "ACTIVE", StartDate: today, EndDate: today, TableTypes: []string{"Snooker"}})
+
+	if w.Code != http.StatusBadRequest || len(sessions.updated) != 0 {
+		t.Fatalf("expected 400 and no discount, got %d %s", w.Code, w.Body.String())
 	}
 }
