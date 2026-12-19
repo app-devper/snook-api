@@ -4,9 +4,11 @@ import (
 	"net/http"
 	"snook/app/core/errcode"
 	"snook/app/data/entities"
+	"snook/app/data/repositories"
 	"snook/app/domain"
 	"snook/app/domain/request"
 	"snook/middlewares"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -44,37 +46,7 @@ func ApplyPaymentAPI(route *gin.RouterGroup, repository *domain.Repository) {
 		ctx.JSON(http.StatusOK, payments)
 	})
 
-	r.POST("", middlewares.RequireSession(repository.Auth), func(ctx *gin.Context) {
-		var req request.Payment
-		if err := ctx.ShouldBindJSON(&req); err != nil {
-			errcode.Abort(ctx, http.StatusBadRequest, errcode.PY_BAD_REQUEST_001, err.Error())
-			return
-		}
-		sessionId, _ := primitive.ObjectIDFromHex(req.SessionId)
-		payment := entities.Payment{
-			SessionId: sessionId, Type: req.Type, Amount: req.Amount,
-			Note: req.Note, CreatedBy: ctx.GetString("UserId"),
-		}
-		// If type is OUTSTANDING, create a creditor record
-		if req.Type == "OUTSTANDING" {
-			session, err := repository.TableSession.GetTableSessionById(sessionId)
-			if err == nil {
-				creditor := entities.Creditor{
-					SessionId: sessionId, CustomerName: req.Note,
-					Amount: req.Amount, Remaining: req.Amount,
-					Status: "PENDING", CreatedBy: ctx.GetString("UserId"),
-				}
-				_, _ = repository.Creditor.CreateCreditor(creditor)
-				_ = session // used for context
-			}
-		}
-		result, err := repository.Payment.CreatePayment(payment)
-		if err != nil {
-			errcode.Abort(ctx, http.StatusBadRequest, errcode.PY_BAD_REQUEST_002, err.Error())
-			return
-		}
-		ctx.JSON(http.StatusCreated, result)
-	})
+	r.POST("", middlewares.RequireSession(repository.Auth), createPayment(repository))
 
 	r.DELETE("/:paymentId", middlewares.RequireSession(repository.Auth), func(ctx *gin.Context) {
 		id, err := primitive.ObjectIDFromHex(ctx.Param("paymentId"))
@@ -88,4 +60,53 @@ func ApplyPaymentAPI(route *gin.RouterGroup, repository *domain.Repository) {
 		}
 		ctx.JSON(http.StatusOK, gin.H{"message": "success"})
 	})
+}
+
+func createPayment(repository *domain.Repository) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		var req request.Payment
+		if err := ctx.ShouldBindJSON(&req); err != nil {
+			errcode.Abort(ctx, http.StatusBadRequest, errcode.PY_BAD_REQUEST_001, err.Error())
+			return
+		}
+		sessionId, err := primitive.ObjectIDFromHex(req.SessionId)
+		if err != nil {
+			errcode.Abort(ctx, http.StatusBadRequest, errcode.PY_BAD_REQUEST_001, "invalid sessionId")
+			return
+		}
+		if req.Amount <= 0 {
+			errcode.Abort(ctx, http.StatusBadRequest, errcode.PY_BAD_REQUEST_001, "amount must be more than zero")
+			return
+		}
+		session, err := repository.TableSession.GetTableSessionById(sessionId)
+		if err != nil {
+			errcode.Abort(ctx, http.StatusBadRequest, errcode.PY_BAD_REQUEST_002, "session not found")
+			return
+		}
+		if session.Status == "CLOSED" {
+			errcode.Abort(ctx, http.StatusBadRequest, errcode.PY_BAD_REQUEST_002, "session already closed")
+			return
+		}
+		userId := ctx.GetString("UserId")
+		payment := entities.Payment{
+			SessionId: sessionId, Type: req.Type, Amount: req.Amount,
+			Note: req.Note, CreatedBy: userId,
+		}
+		var result entities.Payment
+		if req.Type == entities.PaymentOutstanding {
+			customer := strings.TrimSpace(req.Note)
+			if customer == "" {
+				errcode.Abort(ctx, http.StatusBadRequest, errcode.PY_BAD_REQUEST_001, "customer name is required for an outstanding payment")
+				return
+			}
+			result, err = repositories.RecordOutstanding(repository.Payment, repository.Creditor, payment, customer)
+		} else {
+			result, err = repository.Payment.CreatePayment(payment)
+		}
+		if err != nil {
+			errcode.Abort(ctx, http.StatusInternalServerError, errcode.PY_INTERNAL_001, "failed to record the payment: "+err.Error())
+			return
+		}
+		ctx.JSON(http.StatusCreated, result)
+	}
 }
