@@ -7,6 +7,7 @@ import (
 	"snook/app/data/entities"
 	"snook/app/data/repositories"
 	"snook/app/domain/request"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -54,7 +55,7 @@ func OpenTable(sessionEntity repositories.ITableSession, tableEntity repositorie
 	}
 }
 
-func CloseTable(sessionEntity repositories.ITableSession, tableEntity repositories.ITable, orderEntity repositories.ITableOrder, paymentEntity repositories.IPayment, promotionEntity repositories.IPromotion) gin.HandlerFunc {
+func CloseTable(sessionEntity repositories.ITableSession, tableEntity repositories.ITable, orderEntity repositories.ITableOrder, paymentEntity repositories.IPayment, creditorEntity repositories.ICreditor, promotionEntity repositories.IPromotion) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		sessionId, err := primitive.ObjectIDFromHex(ctx.Param("sessionId"))
 		if err != nil {
@@ -141,16 +142,27 @@ func CloseTable(sessionEntity repositories.ITableSession, tableEntity repositori
 				payType = "CASH"
 			}
 			userId := ctx.GetString("UserId")
-			_, payErr := paymentEntity.CreatePayment(entities.Payment{
+			customer := strings.TrimSpace(req.PaymentNote)
+			if payType == entities.PaymentOutstanding && customer == "" {
+				errcode.Abort(ctx, http.StatusBadRequest, errcode.TS_BAD_REQUEST_001, "customer name is required to leave the rest on a Tab")
+				return
+			}
+			final := entities.Payment{
 				SessionId:   sessionId,
 				Type:        payType,
 				Amount:      remaining,
 				Note:        req.PaymentNote,
 				CreatedBy:   userId,
 				CreatedDate: now,
-			})
+			}
+			var payErr error
+			if payType == entities.PaymentOutstanding {
+				_, payErr = repositories.RecordOutstanding(paymentEntity, creditorEntity, final, customer)
+			} else {
+				_, payErr = paymentEntity.CreatePayment(final)
+			}
 			if payErr != nil {
-				errcode.Abort(ctx, http.StatusBadRequest, errcode.TS_BAD_REQUEST_002, "failed to create payment: "+payErr.Error())
+				errcode.Abort(ctx, http.StatusInternalServerError, errcode.TS_INTERNAL_001, "failed to record the payment: "+payErr.Error())
 				return
 			}
 		}
@@ -301,6 +313,10 @@ func ApplyPromotionToSession(sessionEntity repositories.ITableSession, promotion
 		promo, err := promotionEntity.GetPromotionById(promotionId)
 		if err != nil {
 			errcode.Abort(ctx, http.StatusBadRequest, errcode.TS_BAD_REQUEST_002, "promotion not found")
+			return
+		}
+		if !promo.AvailableOn(time.Now(), session.TableType) {
+			errcode.Abort(ctx, http.StatusBadRequest, errcode.TS_BAD_REQUEST_002, "promotion is not available for this table today")
 			return
 		}
 		// Calculate promotion discount based on type

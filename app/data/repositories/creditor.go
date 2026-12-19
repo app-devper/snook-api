@@ -2,6 +2,7 @@ package repositories
 
 import (
 	"context"
+	"errors"
 	"snook/app/data/entities"
 	"snook/db"
 	"time"
@@ -113,4 +114,22 @@ func (entity *creditorEntity) CreateCreditorPayment(payment entities.CreditorPay
 	payment.CreatedDate = time.Now()
 	_, err := entity.payCol.InsertOne(ctx, payment)
 	return payment, err
+}
+
+// RecordOutstanding records the part of a Session's Bill left unpaid: the
+// payment, then the Tab the customer owes for it. When the Tab cannot be
+// saved the payment is taken back, so a retry neither loses the debt nor
+// opens it twice.
+func RecordOutstanding(payments IPayment, tabs ICreditor, payment entities.Payment, customerName string) (entities.Payment, error) {
+	saved, err := payments.CreatePayment(payment)
+	if err != nil {
+		return entities.Payment{}, err
+	}
+	if _, err := tabs.CreateCreditor(entities.NewTab(payment.SessionId, customerName, payment.Amount, payment.CreatedBy)); err != nil {
+		if undoErr := payments.DeletePayment(saved.Id); undoErr != nil {
+			return entities.Payment{}, errors.Join(err, undoErr)
+		}
+		return entities.Payment{}, err
+	}
+	return saved, nil
 }

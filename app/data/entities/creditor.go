@@ -32,3 +32,15 @@ type CreditorPayment struct {
 	CreatedBy   string             `bson:"createdBy" json:"-"`
 	CreatedDate time.Time          `bson:"createdDate" json:"createdDate"`
 }
+
+// PaymentOutstanding is the payment type for the part of a Bill left on a Tab.
+const PaymentOutstanding = "OUTSTANDING"
+
+// NewTab is the Tab a named customer owes for an unpaid amount of a Session.
+func NewTab(sessionId primitive.ObjectID, customerName string, amount float64, createdBy string) Creditor {
+	return Creditor{
+		SessionId: sessionId, CustomerName: customerName,
+		Amount: amount, Remaining: amount,
+		Status: "PENDING", CreatedBy: createdBy,
+	}
+}

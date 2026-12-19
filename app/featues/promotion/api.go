@@ -1,6 +1,7 @@
 package promotion
 
 import (
+	"errors"
 	"net/http"
 	"snook/app/core/errcode"
 	"snook/app/data/entities"
@@ -57,8 +58,11 @@ func ApplyPromotionAPI(route *gin.RouterGroup, repository *domain.Repository) {
 				errcode.Abort(ctx, http.StatusBadRequest, errcode.PM_BAD_REQUEST_001, err.Error())
 				return
 			}
-			startDate, _ := time.Parse("2006-01-02", req.StartDate)
-			endDate, _ := time.Parse("2006-01-02", req.EndDate)
+			startDate, endDate, err := parsePromotionDates(req.StartDate, req.EndDate)
+			if err != nil {
+				errcode.Abort(ctx, http.StatusBadRequest, errcode.PM_BAD_REQUEST_001, err.Error())
+				return
+			}
 			status := req.Status
 			if status == "" {
 				status = "ACTIVE"
@@ -90,8 +94,11 @@ func ApplyPromotionAPI(route *gin.RouterGroup, repository *domain.Repository) {
 				errcode.Abort(ctx, http.StatusBadRequest, errcode.PM_BAD_REQUEST_001, err.Error())
 				return
 			}
-			startDate, _ := time.Parse("2006-01-02", req.StartDate)
-			endDate, _ := time.Parse("2006-01-02", req.EndDate)
+			startDate, endDate, err := parsePromotionDates(req.StartDate, req.EndDate)
+			if err != nil {
+				errcode.Abort(ctx, http.StatusBadRequest, errcode.PM_BAD_REQUEST_001, err.Error())
+				return
+			}
 			promo := entities.Promotion{
 				Name: req.Name, Description: req.Description, Type: req.Type,
 				PlayHours: req.PlayHours, FreeHours: req.FreeHours,
@@ -119,4 +126,23 @@ func ApplyPromotionAPI(route *gin.RouterGroup, repository *domain.Repository) {
 			}
 			ctx.JSON(http.StatusOK, gin.H{"message": "success"})
 		})
+}
+
+const promotionDateLayout = "2006-01-02"
+
+// parsePromotionDates reads a Promotion's first and last day, YYYY-MM-DD,
+// stored as midnight UTC of each date (see entities.PromotionDay).
+func parsePromotionDates(start, end string) (time.Time, time.Time, error) {
+	startDate, err := time.Parse(promotionDateLayout, start)
+	if err != nil {
+		return time.Time{}, time.Time{}, errors.New("startDate must be YYYY-MM-DD")
+	}
+	endDate, err := time.Parse(promotionDateLayout, end)
+	if err != nil {
+		return time.Time{}, time.Time{}, errors.New("endDate must be YYYY-MM-DD")
+	}
+	if endDate.Before(startDate) {
+		return time.Time{}, time.Time{}, errors.New("endDate must not be before startDate")
+	}
+	return startDate, endDate, nil
 }
